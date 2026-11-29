@@ -211,6 +211,19 @@ def create_unified_radix_cache(
             )
 
             linker_cls = UMBPDirectLinker
+        elif backend == "distkv":
+            try:
+                from distkv.adapters.sglang.hcu_direct_linker import (
+                    DistKVHcuDirectLinker,
+                )
+            except ImportError as exc:
+                raise ImportError(
+                    "unified_cache_external_linker_backend='distkv' requires the "
+                    "DistKV package (distkv.adapters.sglang.hcu_direct_linker) "
+                    "to be installed or on PYTHONPATH."
+                ) from exc
+
+            linker_cls = DistKVHcuDirectLinker
         else:
             raise ValueError(
                 f"Unknown unified cache external linker backend: {backend!r}"
