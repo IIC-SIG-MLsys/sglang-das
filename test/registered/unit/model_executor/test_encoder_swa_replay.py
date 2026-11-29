@@ -1158,5 +1158,140 @@ class TestEncoderReplayDpStartupCheck(CustomTestCase):
                     self._validate(is_hip=is_hip, attn_dp_size=attn_dp_size)
 
 
+class TestHcuDistKVExternalLinkerHook(CustomTestCase):
+    """HCU CP8 LayerSplit + Mooncake PD accepts DistKV external linker alongside Mooncake."""
+
+    def _validate_hcu_linker(self, backend: str):
+        view = SimpleNamespace(
+            dsv4_attn_backend="dsv4",
+            cuda_graph_config=SimpleNamespace(
+                prefill=SimpleNamespace(backend=Backend.DISABLED)
+            ),
+            enable_encoder_swa_bounded_replay=True,
+            enable_cp_cache_layer_split=True,
+            disaggregation_mode="prefill",
+            disaggregation_transfer_backend="mooncake",
+            enable_prefill_cp=True,
+            cp_strategy="interleave",
+            attn_cp_size=8,
+            attn_dp_size=1,
+            ep_join_mode=None,
+            enable_unified_cache_external_linker=True,
+            unified_cache_external_linker_backend=backend,
+            enable_unified_memory=False,
+            enable_mixed_chunk=False,
+            enable_lora=False,
+            enable_session_radix_cache=False,
+            speculative_algorithm=None,
+            enable_hisparse=False,
+            enable_two_batch_overlap=False,
+            pp_size=1,
+            enable_decoder_swa_bounded_replay=False,
+        )
+        model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="deepseek_v41")
+        )
+        with (
+            override_platform(is_cuda=False, is_hip=True, is_npu=False, is_musa=False),
+            patch.object(deepseek_v4_hook, "_is_hcu", True),
+            patch.object(deepseek_v4_hook, "is_gfx95_supported", return_value=False),
+            patch(f"{_ENV_GATE}.is_unified_kv_triton", return_value=False),
+            patch.object(deepseek_v4_hook, "resolving_view", return_value=view),
+            patch.object(
+                deepseek_v4_hook, "model_config_of", return_value=model_config
+            ),
+        ):
+            deepseek_v4_hook.validate_deepseek_v41_features(object())
+
+    def test_hcu_encoder_replay_allows_distkv_and_rejects_mori(self):
+        for backend in ("mooncake", "distkv"):
+            with self.subTest(backend=backend):
+                self._validate_hcu_linker(backend)
+        with self.assertRaisesRegex(ValueError, "external cache linker"):
+            self._validate_hcu_linker("mori")
+
+    def test_memory_arg_choices_include_distkv(self):
+        import typing
+
+        from sglang.srt.arg_groups.fields.memory import Memory
+
+        hints = typing.get_type_hints(Memory, include_extras=True)
+        arg_meta = hints["unified_cache_external_linker_backend"].__metadata__[0]
+        self.assertIn("distkv", arg_meta.choices)
+
+    def test_registry_routes_distkv_external_linker(self):
+        import sys
+        import types
+
+        from sglang.srt.mem_cache import registry
+
+        created = {}
+
+        class _StubDistKVLinker:
+            def __init__(self, server_args, params, *, components):
+                created["args"] = (server_args, params, components)
+                self.layer_done_counter = object()
+
+        fake_pkg = types.ModuleType("distkv")
+        fake_adapters = types.ModuleType("distkv.adapters")
+        fake_sglang = types.ModuleType("distkv.adapters.sglang")
+        fake_mod = types.ModuleType("distkv.adapters.sglang.hcu_direct_linker")
+        fake_mod.DistKVHcuDirectLinker = _StubDistKVLinker
+
+        kvcache = MagicMock()
+        params = SimpleNamespace(
+            req_to_token_pool=SimpleNamespace(),
+            token_to_kv_pool_allocator=SimpleNamespace(get_kvcache=lambda: kvcache),
+        )
+        tp_worker = MagicMock()
+        ctx = SimpleNamespace(
+            server_args=object(),
+            params=params,
+            is_hybrid_ssm=False,
+            is_hybrid_swa=False,
+            full_tokens_per_layer=None,
+            enable_hierarchical_cache=False,
+            tp_worker=tp_worker,
+        )
+
+        class _FakeCache:
+            def __init__(self, _params):
+                self.components = {"full": object()}
+                self.linker = None
+
+            def init_cache_linker(self, linker):
+                self.linker = linker
+
+        mem_cfg = SimpleNamespace(
+            enable_unified_cache_external_linker=True,
+            unified_cache_external_linker_backend="distkv",
+        )
+        disagg_cfg = SimpleNamespace(disaggregation_decode_retraction_backup="none")
+        with (
+            patch.dict(
+                sys.modules,
+                {
+                    "distkv": fake_pkg,
+                    "distkv.adapters": fake_adapters,
+                    "distkv.adapters.sglang": fake_sglang,
+                    "distkv.adapters.sglang.hcu_direct_linker": fake_mod,
+                },
+            ),
+            patch.object(registry, "get_memory", return_value=mem_cfg),
+            patch.object(registry, "get_disagg", return_value=disagg_cfg),
+            patch.object(registry, "use_mlx", return_value=False),
+        ):
+            cache = registry.create_unified_radix_cache(ctx, cache_class=_FakeCache)
+
+        self.assertIsInstance(cache.linker, _StubDistKVLinker)
+        self.assertEqual(created["args"][2], {"full"})
+        kvcache.register_layer_transfer_counter.assert_called_once_with(
+            cache.linker.layer_done_counter
+        )
+        tp_worker.register_hicache_layer_transfer_counter.assert_called_once_with(
+            cache.linker.layer_done_counter
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

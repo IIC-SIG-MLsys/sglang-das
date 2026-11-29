@@ -49,6 +49,11 @@ from sglang.srt.utils.weight_checker import overall_checksum
 
 logger = logging.getLogger(__name__)
 
+_IMMUTABLE_WEIGHTS_ERROR = (
+    "The external KV cache requires immutable weights. Restart the server with "
+    "the new model revision to change weights."
+)
+
 
 def _merge_checksum_payloads(role_payloads: List[Tuple[str, Dict]]) -> Dict:
     merged: Dict[str, str] = {}
@@ -93,6 +98,7 @@ class SchedulerWeightUpdaterManager:
     is_fully_idle: Callable[..., bool]
     scheduler: Optional[Any] = None
     metrics_collector: Optional[Any] = None
+    requires_immutable_weights: bool = field(init=False, default=False)
     offload_tags: set = field(default_factory=set)
     stashed_model_static_state: Any = None
     # replicated on every TP rank, so a rejected call returns on all ranks before any barrier
@@ -101,6 +107,19 @@ class SchedulerWeightUpdaterManager:
 
     def __post_init__(self) -> None:
         self.tp_cpu_group = get_parallel().tp_group.cpu_group
+        cache = getattr(self.scheduler, "tree_cache", None)
+        if cache is not None:
+            from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+            if isinstance(cache, UnifiedRadixCache) and cache.linker is not None:
+                self.requires_immutable_weights = (
+                    getattr(
+                        cache.linker.cache_linker,
+                        "requires_immutable_weights",
+                        False,
+                    )
+                    is True
+                )
 
     @contextmanager
     def _observe_weight_load(self, source: str) -> Iterator[None]:
@@ -137,6 +156,10 @@ class SchedulerWeightUpdaterManager:
 
     def update_weights_from_disk(self, recv_req: UpdateWeightFromDiskReqInput):
         """In-place update of the weights from disk."""
+        if getattr(self, "requires_immutable_weights", False):
+            return UpdateWeightFromDiskReqOutput(
+                success=False, message=_IMMUTABLE_WEIGHTS_ERROR, num_paused_requests=0
+            )
         with self._observe_weight_load("disk"):
             success, message = True, "Succeeded to update model weights."
             target_updated = False
@@ -187,8 +210,12 @@ class SchedulerWeightUpdaterManager:
     def update_weights_from_distributed(
         self,
         recv_req: UpdateWeightsFromDistributedReqInput,
-    ) -> Tuple[bool, str]:
+    ) -> UpdateWeightsFromDistributedReqOutput:
         """Update the online model parameter, fanning out to the selected runners."""
+        if getattr(self, "requires_immutable_weights", False):
+            return UpdateWeightsFromDistributedReqOutput(
+                success=False, message=_IMMUTABLE_WEIGHTS_ERROR
+            )
         if self._session is None:
             return UpdateWeightsFromDistributedReqOutput(
                 success=False,
@@ -231,6 +258,10 @@ class SchedulerWeightUpdaterManager:
 
     def update_weights_from_tensor(self, recv_req: UpdateWeightsFromTensorReqInput):
         """Update the online model parameter from tensors on the selected runners."""
+        if getattr(self, "requires_immutable_weights", False):
+            return UpdateWeightsFromTensorReqOutput(
+                success=False, message=_IMMUTABLE_WEIGHTS_ERROR
+            )
         if self._session is None:
             return UpdateWeightsFromTensorReqOutput(
                 success=False,
@@ -264,6 +295,10 @@ class SchedulerWeightUpdaterManager:
 
     def update_weights_from_ipc(self, recv_req: UpdateWeightsFromIPCReqInput):
         """Update the online model parameter from IPC for checkpoint-engine integration."""
+        if getattr(self, "requires_immutable_weights", False):
+            return UpdateWeightsFromIPCReqOutput(
+                success=False, message=_IMMUTABLE_WEIGHTS_ERROR
+            )
         with self._observe_weight_load("ipc"):
             success, message = True, "Succeeded to update model weights."
             target_updated = False
@@ -308,6 +343,10 @@ class SchedulerWeightUpdaterManager:
 
     def begin_weight_update(self, recv_req: BeginWeightUpdateReqInput):
         """Open the session: restore in-place-packed weights on the selected runners."""
+        if getattr(self, "requires_immutable_weights", False):
+            return BeginWeightUpdateReqOutput(
+                success=False, message=_IMMUTABLE_WEIGHTS_ERROR
+            )
         if self._session is not None:
             return BeginWeightUpdateReqOutput(
                 success=False,
