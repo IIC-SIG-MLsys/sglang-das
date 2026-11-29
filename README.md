@@ -1,5 +1,7 @@
 # SGLang: Fast inference for LLMs and multimodal models
 
+> **Hygon DCU / BW1000（`gfx936`）说明**：本仓库为面向海光 HCU/DCU 的 SGLang 优化分支（同步自 [`HYGON-AI/sglang-das`](https://github.com/HYGON-AI/sglang-das) 并叠加 BW1000 DeepSeek-V4.1 性能优化）。完整依赖版本矩阵、外部算子/传输库源码编译步骤、16 卡 PD 启动配置及实测性能基线请直接查看 **[`README_HCU.md`](README_HCU.md#bw1000-deepseek-v41-pd)**，项目路线图见 [Issue #25](https://github.com/IIC-SIG-MLsys/sglang-das/issues/25)。
+
 <p align="center" id="sglangtop">
 <img src="https://raw.githubusercontent.com/sgl-project/sglang/main/assets/logo.png" alt="SGLang" width="400">
 </p>

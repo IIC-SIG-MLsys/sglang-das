@@ -80,6 +80,329 @@ pip install -e "python[srt]" --no-deps --no-build-isolation
 沿用既有路径。首次启用会验证 LightOp 的并列排序规则并编译 JIT，失败时回退
 到原有 dense 路径。
 
+<a id="bw1000-deepseek-v41-pd"></a>
+
+## BW1000（gfx936）16 卡 DeepSeek-V4.1-Flash INT4-W4A8 PD 部署与依赖矩阵
+
+本节记录 `IIC-SIG-MLsys/sglang-das` 在 **2×8 卡海光 BW1000（`gfx936` / DTK `26.04.1-72cu-0915` / 天龙 SHCA RDMA，1P1D 分离）** 上验证通过的完整软件栈版本、外部依赖源码编译方法、启动脚本配置及实测性能/精度基线（持续进展见 [Roadmap #25](https://github.com/IIC-SIG-MLsys/sglang-das/issues/25)）。
+
+### 1. 基础镜像与核心依赖版本矩阵
+
+| 组件 | 仓库地址 | 分支 / 已验证 Commit | 镜像内置旧版 (`sf_b075`) | 升级后实测版本 | 说明 |
+|---|---|---|---|---|---|
+| **基础镜像** | Harbor (`harbor.sourcefind.cn:5443/hcu/admin/base/sglang`) | `0.5.18-ubuntu22.04-dtk26041-py3.10-sf_b075` | DTK `26.04.1-72cu-0915`, PyTorch `2.11.0`, Python `3.10` | 保持基础镜像不变，通过 `/hcu-deps` 只读挂载覆盖 | 无侵入式升级，支持秒级切换/回滚 |
+| **`sglang` 运行时** | [IIC-SIG-MLsys/sglang-das](https://github.com/IIC-SIG-MLsys/sglang-das)（同步自 [HYGON-AI/sglang-das](https://github.com/HYGON-AI/sglang-das)） | `main @ 57ce5139a4`（含上游 [`f4f913da31`](https://github.com/HYGON-AI/sglang-das/commit/f4f913da31) + PR #27–#35） | `0.5.18` (2026-10-21) | 本仓库 `main` 源码挂载 `/source:ro` | 含 BW1000 Prefill CP、Fused FP4 MQA、Compact BF16 Gather、静态 INT8 BLAS 表等优化 |
+| **`sglang-kernel`** | [IIC-SIG-MLsys/sglang-das](https://github.com/IIC-SIG-MLsys/sglang-das) (`python/sglang/kernels/aot`) | `main @ 57ce5139a4` | `0.4.6.post1` (2026-10-21) | `0.4.10` (`sglang_kernel-0.4.10-cp39-abi3-linux_x86_64.whl`) | 编入 PR #30 `int8_gemm_kernel.cu` / `int8_gemm_hipblaslt.h` RAII 与静态 `gfx936` algo 表 |
+| **`sglang-router`** | [IIC-SIG-MLsys/sglang-das](https://github.com/IIC-SIG-MLsys/sglang-das) (`sgl-model-gateway/bindings/python`) | `main @ 57ce5139a4` | `0.3.2` 旧编译版 | `0.3.2` (`ci` profile 重编，含 `56080a6d` 流式 `[DONE]` 修复) | Router 需挂载模型目录 `:ro` 使 `AddTokenizer` 正常加载 |
+| **`lightop`** | [HYGON-AI/lightop](https://github.com/HYGON-AI/lightop) | `master @` [`7a03faada7`](https://github.com/HYGON-AI/lightop/commit/7a03faada7) | `0.6.0` (2026-10/11 旧版) | `0.6.0+das.dtk26041` | 领先旧版 33 个提交，解锁 `dsv4_gather_upconvert_compact_k_cache_paged` 与最新 W8A8/融合算子（其后上游提交仅涉及 `gfx938` MiniMax 3.1） |
+| **`triton`** | [HYGON-AI/triton-das](https://github.com/HYGON-AI/triton-das) | `release/3.6.x @` [`5813acb6e0`](https://github.com/HYGON-AI/triton-das/commit/5813acb6e0) | `3.6.0+...261017.g46f0be` | `3.6.0+staging` | 领先镜像 53+ 提交（最新 HEAD），含 64-bank LDS、异步 global-to-LDS 与 MMAC 指令优化 |
+| **`mooncake`** | [HYGON-AI/mooncake-das](https://github.com/HYGON-AI/mooncake-das) | `v0.3.14_dev @` [`91e20693ce`](https://github.com/HYGON-AI/mooncake-das/commit/91e20693ce) | `0.3.13.post1+...260922.g466e70` | `0.3.14+das.opt1.dtk26041.g91e206` | 最新 HEAD，开启 SHCA + HyLink + HIP + etcd，worker-owned CQ 轮询与 RDMA slice 流水线 |
+| **`megamoe`** | 闭源预编译目录（`/megamoe-gfx936`） | `gfx936` 预编译包 | 镜像 2026-10-08 旧版 | 外挂 2026-11-18 重编版 | Prefill MoE 主力后端（`PREFILL_MOE_BACKEND=megamoe`） |
+| **DTK BLAS** | 闭源基础镜像内置（`/opt/dtk`） | `DTK-26.04-blas-nightly-1021` | `2026-10-21` | 同左（待获取海光 `gemm_asm_gfx936_80cu_20261111` 调优包后升级） | 83-shape sweep 证实当前 BLAS 下 W8A8/INT8 静态表已逼近上限 |
+
+> 其他镜像内置组件现状：`deep-ep-shca`（镜像 `1.1.1+261023` 比公开 [HYGON-AI/DeepEP-das](https://github.com/HYGON-AI/DeepEP-das) 更新）；`flash_mla`（`1.2.0`，公开 [HYGON-AI/FlashMLA-das](https://github.com/HYGON-AI/FlashMLA-das) 同样缺少 BF16 `extra_kv`，已由 PR #35 + `lightop@7a03faada7` 的 `compact_gather` 绕过）；`aiter` 在 `SGLANG_USE_AITER=0` 配置下不走 MoE/Attn 主路径。
+
+### 2. 依赖源码编译与 `/hcu-deps` 无侵入打包
+
+所有 wheel 均在同款基础镜像 `sf_b075` 容器内（需挂载 `/opt/hyhal:/opt/hyhal:ro` 及 GPU 设备 `/dev/kfd /dev/dri`）面向 `gfx936` 编译，避免污染系统环境：
+
+```bash
+# 1) 编译 sglang-kernel 0.4.10（在 sglang-das 仓库根目录）
+cd python/sglang/kernels/aot
+AMDGPU_TARGET=gfx936 PYTORCH_ROCM_ARCH=gfx936 python3 setup_hip.py bdist_wheel
+
+# 2) 编译 sglang-router 0.3.2（需 Rust 工具链与 maturin）
+cd sgl-model-gateway/bindings/python
+maturin build --profile ci --out dist
+
+# 3) 编译 HYGON-AI/lightop @ 7a03faada7
+git clone https://github.com/HYGON-AI/lightop.git && cd lightop && git checkout 7a03faada7
+PYTORCH_ROCM_ARCH=gfx936 pip wheel --no-build-isolation --no-deps -w dist .
+
+# 4) 编译 HYGON-AI/triton-das @ 5813acb6e0（复用海光预编译 LLVM 477070d9，详见 triton-das 仓库 cmake/llvm-hash.txt）
+git clone -b release/3.6.x https://github.com/HYGON-AI/triton-das.git && cd triton-das && git checkout 5813acb6e0
+TRITON_OFFLINE_BUILD=1 TRITON_BUILD_PROTON=OFF LLVM_SYSPATH="${LLVM_SYSPATH}" \
+  pip wheel --no-build-isolation --no-deps -w dist .
+
+# 5) 编译 HYGON-AI/mooncake-das @ 91e20693ce（需 Go 1.25+、pybind11 子模块；离线环境可预备 alibaba/yalantinglibs）
+git clone -b v0.3.14_dev --recursive https://github.com/HYGON-AI/mooncake-das.git
+cd mooncake-das && git checkout 91e20693ce
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DUSE_SHCA=ON -DUSE_HYLINK=ON -DUSE_HIP=ON -DUSE_CUDA=OFF \
+  -DENABLE_MULTI_PROTOCOL=ON -DUSE_ETCD=ON -DSTORE_USE_ETCD=ON \
+  -DBUILD_UNIT_TESTS=OFF -DBUILD_SHARED_LIBS=ON \
+  -DFETCHCONTENT_SOURCE_DIR_YALANTINGLIBS="${YALANTINGLIBS_SRC}"
+cmake --build build -j"$(nproc)"
+./scripts/build_wheel.sh 3.10 dist
+```
+
+将上述 wheel 安装到宿主机独立目录（Prefill/Decode 共享 `kernel-deps`，Router 单独 `router-deps`）：
+
+```bash
+# 在 sf_b075 容器内解包到独立目标目录（无需修改容器镜像）
+pip install --no-deps --no-compile --target "${EXP_DIR}/kernel-deps" \
+  lightop-*.whl sglang_kernel-*.whl triton-*.whl mooncake_transfer_engine_shca-*.whl
+
+pip install --no-deps --no-compile --target "${EXP_DIR}/router-deps" \
+  sglang_router-*.whl
+```
+
+> **上线核验（强烈建议）**：服务就绪后在 Prefill/Decode 容器内执行 `grep -E "/usr/local/.*(triton|mooncake|lightop|sgl_kernel)" /proc/$(pgrep -f "sglang::scheduler" | head -n 1)/maps`，确认输出为空且全部从 `/hcu-deps` 加载。
+
+### 3. 16 卡（1P1D）生产启动配置
+
+以下为两节点 16×BW1000 部署 `DeepSeek-V4.1-Flash-1017-Channel-INT4-w4a8` 的完整启动模板（按需替换 `PREFILL_IP`、`DECODE_IP`、`MODEL_PATH`、`EXP_DIR`、`SRC_DIR`、`IMAGE`）。
+
+#### 3.1 Prefill 节点（Node 1，8×BW1000）
+
+容器启动命令：
+
+```bash
+docker run -d --name dcu-p1-exp-prefill \
+  --network host --ipc private --shm-size 214748364800 \
+  --cap-add CAP_IPC_LOCK --cap-add CAP_SYS_NICE \
+  --device /dev/kfd --device /dev/mkfd --device /dev/dri --device /dev/infiniband \
+  -v "${EXP_DIR}/kernel-deps:/hcu-deps:ro" \
+  -v "${MEGAMOE_DIR}:/megamoe-gfx936:ro" \
+  -v "${MODEL_PATH}:/hygon/DeepSeek-V4.1-Flash-1017-Channel-INT4-w4a8:ro" \
+  -v /opt/hyhal:/opt/hyhal:ro \
+  -v "${EXP_DIR}:/exp" \
+  -v "${SRC_DIR}:/source:ro" \
+  -e PD_NODE_IP="${PREFILL_IP}" \
+  -e BOOTSTRAP_PORT=31998 \
+  -e PYTHONPATH="/source/python:/hcu-deps:/megamoe-gfx936" \
+  -e PREFILL_MOE_BACKEND=megamoe \
+  -e MEGA_MOE_RUNTIME=megamoe \
+  -e EP_REDUNDANT_EXPERTS=0 \
+  -e INIT_EXPERT_LOCATION=/exp/eplb_dump/prefill_eplb_red0.json \
+  -e SGLANG_OPT_DSV41_CP_SWA_RANK_MAJOR_STORE=1 \
+  -e SGLANG_OPT_DSV41_CP_LOCAL_COMPRESSOR_PROJECTION=1 \
+  -e SGLANG_OPT_INT8_WO_A_FUSED_INVROPE=1 \
+  -e SGLANG_HCU_PARALLEL_KV_ALLOC_EXTEND=1 \
+  -e SGLANG_HCU_OPT_DSV41_FUSED_FP4_MQA=1 \
+  "${IMAGE}" /exp/prefill.sh 31083
+```
+
+`/exp/prefill.sh` 核心环境变量与 `sglang serve` 参数：
+
+```bash
+#!/bin/bash
+set -euo pipefail
+ulimit -c 0
+mkdir -p /var/log/hylog /exp/eplb_dump
+
+export NCCL_SOCKET_IFNAME=eno1
+export GLOO_SOCKET_IFNAME=eno1
+export MOONCAKE_LOCAL_HOSTNAME="${PD_NODE_IP:?}"
+export MOONCAKE_PROTOCOL=rdma
+export HF_HUB_OFFLINE=1
+export TRANSFORMERS_OFFLINE=1
+export PYTHONDONTWRITEBYTECODE=1
+export SGLANG_EXPERT_DISTRIBUTION_RECORDER_DIR=/exp/eplb_dump
+
+export SGLANG_OPT_SWIGLU_CLAMP_FUSION=false
+export SGLANG_USE_AITER=0
+export SGLANG_USE_AITER_AG=0
+export SGLANG_ROCM_USE_AITER_MOE=0
+export SGLANG_USE_LIGHTOP=1
+export SGLANG_USE_LIGHTOP_GROUP_FP8_QUANT=1
+export SGLANG_USE_DPSKV4_LIGHTOP_QUANT_K_CACHE=1
+export SGLANG_USE_DPSKV4_LIGHTOP_RMSNORM=1
+export SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1
+export SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT=per_rank
+export SGLANG_HCU_ENABLE_DSV41_W4A8_ENGRAM_LOAD_OPTIMIZATION=1
+export SGLANG_DSV4_SPLIT_PREFILL_DECODE_MLA=1
+export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
+export SGLANG_USE_W4A8_CONTIGUOUS_HIPC=1
+export LIGHTOP_PREFILL_SPARSE_PREP_FUSION=3
+export SGLANG_DSV4_HC_BF16X3_MIN_ROWS=4096
+export SGLANG_HCU_MEGA_MOE_RUNTIME="${MEGA_MOE_RUNTIME:-megamoe}"
+export SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=4096
+export SGLANG_DSV41_PAGED_MQA_LOGITS_FREE_MEM_FRACTION=0.05
+export SGLANG_KVALLOC_KERNEL=0
+export HSA_USERPTR_FOR_PAGED_MEM=0
+export SGLANG_HCU_DSV41_BF16_MAIN_PROJ_PREPACK=1
+
+export NCCL_NET_PLUGIN=shca
+export NCCL_IB_HCA=shca_0,shca_1,shca_2,shca_3
+export ROCSHMEM_MAX_NUM_CONTEXTS=48
+export MC_ENABLE_DEST_DEVICE_AFFINITY=1
+export UCX_NET_DEVICES=shca_0,shca_1,shca_2,shca_3
+export MC_ALLOWED_IBV_DEVICES=shca_0,shca_1,shca_2,shca_3
+export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=1200
+export SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER=1
+
+exec sglang serve \
+    --model-path /hygon/DeepSeek-V4.1-Flash-1017-Channel-INT4-w4a8 \
+    --tp-size 8 --ep-size 8 \
+    --enable-prefill-cp --attn-cp-size 8 \
+    --reasoning-parser auto --tool-call-parser auto \
+    --cp-strategy interleave \
+    --enable-cp-cache-layer-split \
+    --enable-decoder-swa-bounded-replay \
+    --ep-num-redundant-experts "${EP_REDUNDANT_EXPERTS:-0}" \
+    --init-expert-location "${INIT_EXPERT_LOCATION:-trivial}" \
+    ${EXTRA_SGLANG_ARGS:-} \
+    --host "$PD_NODE_IP" --port "${1:-31083}" \
+    --trust-remote-code --enable-metrics \
+    --cuda-graph-backend-prefill disabled \
+    --enable-cache-report --mem-fraction-static 0.85 \
+    --cpu-offload-gb 0 --dist-timeout 1800 \
+    --max-running-requests 32 \
+    --deepep-mode normal --moe-a2a-backend "${PREFILL_MOE_BACKEND:-megamoe}" \
+    --disaggregation-ib-device shca_0,shca_1,shca_2,shca_3 \
+    --chunked-prefill-size 32768 --max-prefill-tokens 32768 \
+    --disaggregation-mode prefill \
+    --disaggregation-bootstrap-port "${BOOTSTRAP_PORT:-31998}" \
+    --disaggregation-transfer-backend mooncake \
+    --speculative-algorithm DSPARK --speculative-dspark-block-size 5 \
+    --speculative-moe-a2a-backend deepep --speculative-moe-runner-backend deep_gemm
+```
+
+#### 3.2 Decode 节点（Node 2，8×BW1000）
+
+容器启动命令：
+
+```bash
+docker run -d --name dcu-p1-exp-decode \
+  --network host --ipc private --shm-size 214748364800 \
+  --cap-add CAP_IPC_LOCK --cap-add CAP_SYS_NICE \
+  --device /dev/kfd --device /dev/mkfd --device /dev/dri --device /dev/infiniband \
+  -v "${EXP_DIR}/kernel-deps:/hcu-deps:ro" \
+  -v "${MODEL_PATH}:/hygon/DeepSeek-V4.1-Flash-1017-Channel-INT4-w4a8:ro" \
+  -v /opt/hyhal:/opt/hyhal:ro \
+  -v "${EXP_DIR}:/exp" \
+  -v "${SRC_DIR}:/source:ro" \
+  -e PD_NODE_IP="${DECODE_IP}" \
+  -e BOOTSTRAP_PORT=31998 \
+  -e PYTHONPATH="/source/python:/hcu-deps" \
+  -e INIT_EXPERT_LOCATION=/exp/eplb_dump/decode_eplb_red0.json \
+  -e SGLANG_HCU_PARALLEL_KV_ALLOC_EXTEND=1 \
+  "${IMAGE}" /exp/decode.sh 31084
+```
+
+`/exp/decode.sh` 核心环境变量与 `sglang serve` 参数：
+
+```bash
+#!/bin/bash
+set -euo pipefail
+ulimit -c 0
+mkdir -p /var/log/hylog /exp/eplb_dump
+
+export NCCL_SOCKET_IFNAME=eno1
+export GLOO_SOCKET_IFNAME=eno1
+export MOONCAKE_LOCAL_HOSTNAME="${PD_NODE_IP:?}"
+export MOONCAKE_PROTOCOL=rdma
+export HF_HUB_OFFLINE=1
+export TRANSFORMERS_OFFLINE=1
+export PYTHONDONTWRITEBYTECODE=1
+export SGLANG_EXPERT_DISTRIBUTION_RECORDER_DIR=/exp/eplb_dump
+
+export SGLANG_OPT_SWIGLU_CLAMP_FUSION=false
+export SGLANG_USE_AITER=0
+export SGLANG_USE_AITER_AG=0
+export SGLANG_ROCM_USE_AITER_MOE=0
+export SGLANG_USE_LIGHTOP=1
+export SGLANG_USE_LIGHTOP_GROUP_FP8_QUANT=1
+export SGLANG_USE_DPSKV4_LIGHTOP_QUANT_K_CACHE=1
+export SGLANG_USE_DPSKV4_LIGHTOP_RMSNORM=1
+export SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1
+export SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT=per_rank
+export SGLANG_HCU_ENABLE_DSV41_W4A8_ENGRAM_LOAD_OPTIMIZATION=1
+export SGLANG_DSV4_SPLIT_PREFILL_DECODE_MLA=1
+export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
+export SGLANG_HCU_OPT_ENGRAM_GATE=1
+export SGLANG_USE_W4A8_MASKED_HIPC=1
+export HSA_USERPTR_FOR_PAGED_MEM=0
+
+export NCCL_NET_PLUGIN=shca
+export NCCL_IB_HCA=shca_0,shca_1,shca_2,shca_3
+export ROCSHMEM_MAX_NUM_CONTEXTS=48
+export MC_ENABLE_DEST_DEVICE_AFFINITY=1
+export UCX_NET_DEVICES=shca_0,shca_1,shca_2,shca_3
+export MC_ALLOWED_IBV_DEVICES=shca_0,shca_1,shca_2,shca_3
+export SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT=1200
+export SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER=1
+export SGLANG_HEALTH_CHECK_TIMEOUT=10000
+export SGLANG_HCU_FUSED_MHC_BOUNDARY=1
+export SGLANG_OPT_BF16_FP32_GEMM_ALGO=lightop
+
+exec sglang serve \
+    --model-path /hygon/DeepSeek-V4.1-Flash-1017-Channel-INT4-w4a8 \
+    --tp-size 8 --dp 8 --ep 8 \
+    --reasoning-parser auto --tool-call-parser auto \
+    --enable-dp-attention --enable-dp-lm-head --enable-single-batch-overlap \
+    --host "$PD_NODE_IP" --port "${1:-31084}" \
+    --trust-remote-code --enable-metrics \
+    --mem-fraction-static 0.86 \
+    --ep-num-redundant-experts 0 \
+    --init-expert-location "${INIT_EXPERT_LOCATION:-trivial}" \
+    ${EXTRA_SGLANG_ARGS:-} \
+    --cpu-offload-gb 0 --dist-timeout 1800 \
+    --moe-runner-backend deep_gemm --moe-a2a-backend deepep --deepep-mode low_latency \
+    --disable-custom-all-reduce \
+    --max-running-requests 64 --cuda-graph-max-bs-decode 64 \
+    --speculative-algorithm DSPARK --speculative-dspark-block-size 5 \
+    --speculative-moe-a2a-backend deepep --speculative-moe-runner-backend deep_gemm \
+    --disaggregation-ib-device shca_0,shca_1,shca_2,shca_3 \
+    --disaggregation-mode decode --disaggregation-transfer-backend mooncake \
+    --disaggregation-bootstrap-port "${BOOTSTRAP_PORT:-31998}"
+```
+
+#### 3.3 PD Router（Node 1，待 Prefill/Decode 均返回 HTTP 200 后启动）
+
+```bash
+docker run -d --name dcu-p1-exp-router \
+  --network host \
+  -v "${EXP_DIR}/router-deps:/router-deps:ro" \
+  -v "${MODEL_PATH}:/hygon/DeepSeek-V4.1-Flash-1017-Channel-INT4-w4a8:ro" \
+  -e PYTHONPATH="/router-deps" \
+  "${IMAGE}" \
+  python3 -m sglang_router.launch_router \
+    --pd-disaggregation \
+    --prefill "http://${PREFILL_IP}:31083" 31998 \
+    --decode "http://${DECODE_IP}:31084" \
+    --host "${PREFILL_IP}" --port 31085 \
+    --prometheus-port 31086 \
+    --request-timeout-secs 600
+```
+
+> Router 挂载与 Worker 一致的只读模型路径 `/hygon/DeepSeek-V4.1-Flash-1017-Channel-INT4-w4a8:ro`，确保 `AddTokenizer` 成功加载 `vocab_size=128000`。
+
+#### 3.4 关键优化开关速查
+
+| 环境变量 | 生效角色 | 作用 |
+|---|---|---|
+| `SGLANG_HCU_OPT_DSV41_FUSED_FP4_MQA=1` | Prefill | PR #33：长上下文（`>=81,920 / 131,072`）启用 `gfx936` HIP JIT 融合 FP4 MQA 分块打分与两阶段精确 Top-K |
+| `SGLANG_OPT_DSV41_CP_SWA_RANK_MAJOR_STORE=1` | Prefill | PR #27：CP SWA KV cache rank-major 存储布局，消除冗余拷贝 |
+| `SGLANG_OPT_DSV41_CP_LOCAL_COMPRESSOR_PROJECTION=1` | Prefill | PR #27：CP 局部压缩投影，减少跨卡通信量 |
+| `SGLANG_OPT_INT8_WO_A_FUSED_INVROPE=1` | Prefill | PR #31：INT8 `wo_a` 融合逆 RoPE 路径 |
+| `SGLANG_HCU_PARALLEL_KV_ALLOC_EXTEND=1` | Prefill / Decode | 并行 KV page 分配与扩展 |
+| `LIGHTOP_PREFILL_SPARSE_PREP_FUSION=3` | Prefill | LightOp 稀疏 Prefill 前处理融合 |
+| `SGLANG_HCU_DSV41_BF16_MAIN_PROJ_PREPACK=1` | Prefill | BF16 主投影权重预打包 |
+| `SGLANG_HCU_FUSED_MHC_BOUNDARY=1` | Decode | mHC 边界融合 |
+| `SGLANG_OPT_BF16_FP32_GEMM_ALGO=lightop` | Decode | BF16/FP32 GEMM 优先走 LightOp |
+| `MC_ENABLE_DEST_DEVICE_AFFINITY=1` | Prefill / Decode | Mooncake RDMA 目标卡亲和性 |
+
+### 4. 实测性能与精度基线（16 卡 BW1000，Step 2 完整软件栈）
+
+在 `2×8` 卡 BW1000（`DeepSeek-V4.1-Flash-1017-Channel-INT4-w4a8`，热态 3 轮中位数）实测结果：
+
+| 场景 | TTFT (`p50`) | TPOT (`p50`) | 输出吞吐 | 备注 |
+|---|---:|---:|---:|---|
+| `4k-cold-c1` (`4096 -> 256`) | `316.4 ms` | `4.96 ms` | `162.0 tok/s` | 单并发低延迟 |
+| `4k-cold-c16` (`4096 -> 256, c=16`) | `1,466.1 ms` | `6.69 ms` | `1,270.8 tok/s` | 对比 MEGA v3 TPOT `-10.6%` |
+| `prefill-32k-c1` (`32768 -> 128`) | `620.8 ms` | `5.17 ms` | `99.7 tok/s` | 单块 32K Prefill |
+| `128k-cold` (`131073 -> 64`) | `2,393.9 ms` | `6.18 ms` | `23.0 tok/s` | KV RDMA 传输 `9.70 ms` |
+| `128k-hbm` (`130816` 命中) | `339.2 ms` | `6.18 ms` | `87.8 tok/s` | 热态 KV RDMA `8.99–11.28 ms` |
+| `400k-cold` (`409600 -> 64`) | `7,271.9 ms` | `5.39 ms` | `8.4 tok/s` | 657 MB KV RDMA 仅 `16.51 ms`（4×SHCA 聚合 `41.9 GB/s`） |
+| `400k-hbm` (`409344/409601` 命中) | `425.6 ms` | `5.44 ms` | — | 较冷启动加速 **`17.1×`** |
+| `decode-c64` (`128 -> 512, c=64`) | `1,170.4 ms` | `19.71 ms` | `2,266.6 tok/s` | 峰值 `2,368.2 tok/s` |
+
+- **长上下文检索**：150K NIAH（`ALPHA-73918-ZETA`，`1.78 s`）与 250K NIAH（`OMEGA-48205-DELTA`，`3.70 s`）均通过。
+- **精度验收**：全量 1,319 题 5-shot GSM8K（`parallel=64, max_new_tokens=512`）准确率 **`88.40%`**（`1,166/1,319`，`invalid=2`，耗时 `61.3 s`，`1,884.8 tok/s`，与基线 `88.4%–89.1%` 一致）。
+- **流式协议**：嵌入式 `data: [DONE]` SSE 流式校验通过。
+
 ## 手动无人值守大模型测试
 
 仓库提供独立 workflow `Manual HCU Unattended Model Test`（文件：`.github/workflows/hcu-manual-model-test.yml`），用于在 HCU runner 上手动启动长时间模型验证任务。它只支持 `workflow_dispatch`，不会在 `pull_request`、`push` 或 `schedule` 时自动触发，因此不属于 PR gate。
