@@ -1162,7 +1162,7 @@ class TestHcuDistKVExternalLinkerHook(CustomTestCase):
     """HCU CP8 LayerSplit + Mooncake PD accepts DistKV external linker alongside Mooncake."""
 
     def _validate_hcu_linker(self, backend: str):
-        view = _View(
+        view = SimpleNamespace(
             dsv4_attn_backend="dsv4",
             cuda_graph_config=SimpleNamespace(
                 prefill=SimpleNamespace(backend=Backend.DISABLED)
@@ -1182,15 +1182,20 @@ class TestHcuDistKVExternalLinkerHook(CustomTestCase):
             enable_mixed_chunk=False,
             enable_lora=False,
             enable_session_radix_cache=False,
+            speculative_algorithm=None,
+            enable_hisparse=False,
+            enable_two_batch_overlap=False,
+            pp_size=1,
+            enable_decoder_swa_bounded_replay=False,
         )
         model_config = SimpleNamespace(
             hf_config=SimpleNamespace(model_type="deepseek_v41")
         )
         with (
-            override_platform(
-                is_cuda=False, is_hip=True, is_npu=False, is_musa=False
-            ),
-            patch.object(deepseek_v4_hook, "is_hcu", return_value=True),
+            override_platform(is_cuda=False, is_hip=True, is_npu=False, is_musa=False),
+            patch.object(deepseek_v4_hook, "_is_hcu", True),
+            patch.object(deepseek_v4_hook, "is_gfx95_supported", return_value=False),
+            patch(f"{_ENV_GATE}.is_unified_kv_triton", return_value=False),
             patch.object(deepseek_v4_hook, "resolving_view", return_value=view),
             patch.object(
                 deepseek_v4_hook, "model_config_of", return_value=model_config
@@ -1201,8 +1206,7 @@ class TestHcuDistKVExternalLinkerHook(CustomTestCase):
     def test_hcu_encoder_replay_allows_distkv_and_rejects_mori(self):
         for backend in ("mooncake", "distkv"):
             with self.subTest(backend=backend):
-                with self.assertRaises(_PastEncoderReplayChecks):
-                    self._validate_hcu_linker(backend)
+                self._validate_hcu_linker(backend)
         with self.assertRaisesRegex(ValueError, "external cache linker"):
             self._validate_hcu_linker("mori")
 

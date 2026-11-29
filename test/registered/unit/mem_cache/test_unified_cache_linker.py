@@ -989,6 +989,68 @@ def test_restorable_prefix_intersects_sparse_rank_results():
     assert hit_pages == 2
 
 
+def test_restorable_prefix_propagates_peer_protocol_error():
+    remote_mask = torch.tensor([-1, 0, 0], dtype=torch.int)
+
+    def reduce(mask, op):
+        mask.copy_(torch.minimum(mask, remote_mask))
+
+    wrapper = UnifiedCacheLinkerWrapper(
+        _cache_for_wrapper(_all_reduce_attn_groups=reduce), _FakeLinker()
+    )
+    with pytest.raises(RuntimeError, match="lookup failed on a peer rank"):
+        wrapper._sync_restorable_prefix([1, 2], num_pages=2, device_hit_pages=0)
+
+
+@pytest.mark.parametrize("peer_verdict", [-1, 0])
+def test_revalidation_distinguishes_peer_protocol_error_from_cache_miss(peer_verdict):
+    linker = _FakeLinker()
+    linker.requires_load_revalidation_consensus = True
+    linker.revalidate_load = lambda transfers: True
+    linker.prepare_load = MagicMock(
+        side_effect=AssertionError("Mooncake session preparation belongs to prefetch")
+    )
+    wrapper = UnifiedCacheLinkerWrapper(
+        _cache_for_wrapper(
+            _all_reduce_attn_groups=lambda value, op: value.fill_(peer_verdict)
+        ),
+        linker,
+    )
+
+    if peer_verdict < 0:
+        with pytest.raises(RuntimeError, match="revalidation failed on a peer rank"):
+            wrapper._revalidate_load([], rid="request")
+    else:
+        assert wrapper._revalidate_load([], rid="request") is False
+    linker.prepare_load.assert_not_called()
+
+
+@pytest.mark.parametrize("fatal", [False, True])
+def test_wait_until_blocks_forward_on_unproven_dma_completion(fatal):
+    """A DMA failure stops the layer; a recoverable failure still lets MLA broadcast."""
+    error = RuntimeError("injected layer load failure")
+    error.fatal_dma_error = fatal
+    broadcasts = []
+    counter = LayerWiseLoadCounter(
+        2, on_layer_ready=lambda index, layer: broadcasts.append((index, layer))
+    )
+    index = counter.update_producer()
+    counter.set_consumer(index)
+    counter.complete(index, 0)
+    counter.fail(index, error)
+
+    counter.wait_until(0)
+    if fatal:
+        with pytest.raises(RuntimeError, match="injected layer load failure") as raised:
+            counter.wait_until(1)
+        assert raised.value is error
+        assert broadcasts == [(index, 0)]
+    else:
+        counter.wait_until(1)
+        assert broadcasts == [(index, 0), (index, 1)]
+    assert counter.finish(index) is False
+
+
 def test_async_offload_pins_node_until_completion():
     linker = _FakeLinker()
     lock_params = object()
@@ -1082,6 +1144,21 @@ def test_finish_loads_adopts_a_peer_rank_failure():
     assert wrapper.finish_loads() == ["a", "b"]  # this rank landed, a peer did not
     assert wrapper.finish_loads() == []  # nothing loaded: no collective
     reduce.assert_called_once()
+
+
+def test_finish_loads_keeps_private_pages_on_peer_dma_fault():
+    wrapper = UnifiedCacheLinkerWrapper(
+        _cache_for_wrapper(_all_reduce_attn_groups=lambda value, op: value.fill_(-1)),
+        _FakeLinker(),
+    )
+    wrapper.inflight_load_rids = ["private"]
+    wrapper.private_load_indices["private"] = torch.tensor([1])
+    wrapper.start_layer_wise_loading()
+
+    with pytest.raises(RuntimeError, match="load completion failed on a peer rank"):
+        wrapper.finish_loads()
+    assert wrapper.inflight_load_rids == ["private"]
+    assert "private" in wrapper.private_load_indices
 
 
 @pytest.mark.parametrize("device_len", [0, 2])
@@ -1288,6 +1365,57 @@ def test_check_hicache_events_commits_common_rank_results():
     assert committed == [[False]]
 
 
+@pytest.mark.parametrize("phase", ["count", "pop"])
+@pytest.mark.parametrize("fault_on_this_rank", [True, False])
+def test_offload_dma_fault_reaches_every_rank_without_committing(
+    phase, fault_on_this_rank
+):
+    """A fault at either polling step must join the peers' MIN before raising."""
+    error = RuntimeError("injected offload DMA fault")
+    reductions = []
+    committed = []
+
+    def count():
+        if phase == "count" and fault_on_this_rank:
+            raise error
+        return 2
+
+    def pop(count):
+        assert count == 2
+        if phase == "pop" and fault_on_this_rank:
+            raise error
+        return [True, False]
+
+    def reduce(value, op):
+        assert op == torch.distributed.ReduceOp.MIN
+        reductions.append(value.tolist())
+        fault_here = phase == "count" or len(reductions) == 2
+        if fault_here and not fault_on_this_rank:
+            value.fill_(-1)
+
+    cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+    cache.linker = SimpleNamespace(
+        num_completed_offloads=count,
+        take_completed_offloads=pop,
+        commit_completed_offloads=committed.append,
+    )
+    cache._all_reduce_attn_groups = reduce
+    message = (
+        "injected offload DMA fault"
+        if fault_on_this_rank
+        else "offload completion failed on a peer rank"
+    )
+    with pytest.raises(RuntimeError, match=message) as raised:
+        cache.check_hicache_events()
+    if fault_on_this_rank:
+        assert raised.value is error
+    if phase == "count":
+        assert reductions == ([[-1]] if fault_on_this_rank else [[2]])
+    else:
+        assert reductions == ([[2], [-1, -1]] if fault_on_this_rank else [[2], [1, 0]])
+    assert not committed
+
+
 @pytest.mark.parametrize(
     "swa_req_ring",
     [None, False, True],
@@ -1369,6 +1497,59 @@ def full_linker_component():
             transfer
         ),
     )
+
+
+@pytest.mark.parametrize("peer_verdict", [0, -1])
+def test_load_back_releases_admission_pins_when_a_peer_disagrees(
+    full_linker_component, peer_verdict
+):
+    """A locally pinned page must become evictable when another rank cannot load."""
+    pinned = {}
+    released = []
+    freed = []
+    verdicts = []
+    linker = _FakeLinker()
+    linker.requires_load_revalidation_consensus = True
+
+    def prepare(rid, transfers):
+        pinned[rid] = transfers[0].keys
+        return True
+
+    def abort(rid):
+        released.extend(pinned.pop(rid))
+
+    def reduce(value, op):
+        assert op == torch.distributed.ReduceOp.MIN
+        verdicts.append(value.item())
+        if len(verdicts) == 2:
+            assert pinned == {"request": ["page"]}
+            value.fill_(peer_verdict)
+
+    def update(phase, req, full_transfer, transfer, prefix_len):
+        assert phase == ExternalLinkerLoadPhase.ABORT
+        freed.extend(transfer.device_indices.tolist())
+
+    linker.prepare_load_for_revalidation = prepare
+    linker.abort_prepared_load = abort
+    full_linker_component.update_external_linker_load = update
+    cache = _cache_for_wrapper(
+        _components_tuple=(full_linker_component,),
+        page_size=2,
+        _all_reduce_attn_groups=reduce,
+    )
+    wrapper = UnifiedCacheLinkerWrapper(cache, linker)
+    wrapper.hit_markers["request"] = ExternalCacheHitMarker(["page"], 0)
+    req = SimpleNamespace(rid="request", last_node=0)
+
+    if peer_verdict < 0:
+        with pytest.raises(RuntimeError, match="revalidation failed on a peer rank"):
+            wrapper.load_back(req)
+    else:
+        assert wrapper.load_back(req) == (0, req.last_node)
+
+    assert verdicts == [1, 1]
+    assert released == ["page"] and not pinned
+    assert freed == [0, 1] and not linker.queued_loads
 
 
 def test_linker_filters_request_relative_swa_from_lookup(

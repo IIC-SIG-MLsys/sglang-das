@@ -3886,20 +3886,44 @@ class UnifiedRadixCache(BasePrefixCache):
     def check_hicache_events(self) -> None:
         """Called per scheduler step to poll async HiCache events."""
         if self.linker is not None:
-            finish_counts = torch.tensor(
-                [self.linker.num_completed_offloads()],
-                dtype=torch.int,
-                device="cpu",
-            )
+            offload_error = None
+            try:
+                local_count = self.linker.num_completed_offloads()
+            except Exception as exc:
+                offload_error = exc
+                local_count = -1
+            finish_counts = torch.tensor([local_count], dtype=torch.int, device="cpu")
             self._all_reduce_attn_groups(finish_counts, torch.distributed.ReduceOp.MIN)
             offload_count = int(finish_counts.item())
-            local_successes = self.linker.take_completed_offloads(offload_count)
-            if local_successes:
-                successes = torch.tensor(local_successes, dtype=torch.int, device="cpu")
-                self._all_reduce_attn_groups(successes, torch.distributed.ReduceOp.MIN)
-                self.linker.commit_completed_offloads(
-                    [bool(success) for success in successes.tolist()]
+            if offload_count < 0:
+                if offload_error is not None:
+                    raise offload_error
+                raise RuntimeError(
+                    "External linker offload completion failed on a peer rank"
                 )
+            if offload_count == 0:
+                return
+
+            # A DMA fault can also surface after the count, while popping results.
+            try:
+                local_successes = self.linker.take_completed_offloads(offload_count)
+                successes = torch.tensor(local_successes, dtype=torch.int, device="cpu")
+            except Exception as exc:
+                offload_error = exc
+                successes = torch.full(
+                    (offload_count,), -1, dtype=torch.int, device="cpu"
+                )
+            self._all_reduce_attn_groups(successes, torch.distributed.ReduceOp.MIN)
+            results = successes.tolist()
+            if -1 in results:
+                if offload_error is not None:
+                    raise offload_error
+                raise RuntimeError(
+                    "External linker offload completion failed on a peer rank"
+                )
+            self.linker.commit_completed_offloads(
+                [bool(success) for success in results]
+            )
             return
 
         # Reap the previous round's PP-sync sends before issuing new ones.

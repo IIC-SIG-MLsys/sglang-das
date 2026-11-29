@@ -11,6 +11,7 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
     SchedulerWeightUpdaterManager,
     _WeightUpdateSession,
 )
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -104,6 +105,7 @@ class TestSchedulerRecordWeightVersionChange(CustomTestCase):
 
 def _runner(result=(True, "ok")):
     runner = Mock()
+    runner.weight_updater.get_model.return_value = SimpleNamespace()
     for method in (
         "update_weights_from_disk",
         "update_weights_from_tensor",
@@ -141,7 +143,14 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
         self.addCleanup(patcher.stop)
         self.recorded = []
 
-    def _build_manager(self, target, draft):
+    def _build_manager(self, target, draft, *, tree_cache=None):
+        scheduler = SimpleNamespace(
+            record_weight_version_change=lambda new_version: self.recorded.append(
+                new_version
+            ),
+        )
+        if tree_cache is not None:
+            scheduler.tree_cache = tree_cache
         return SchedulerWeightUpdaterManager(
             tp_worker=SimpleNamespace(
                 model_runner=target,
@@ -156,11 +165,7 @@ class _WeightUpdaterManagerTestBase(CustomTestCase):
             memory_saver_adapter=None,
             flush_cache=lambda **kwargs: True,
             is_fully_idle=lambda **kwargs: True,
-            scheduler=SimpleNamespace(
-                record_weight_version_change=lambda new_version: self.recorded.append(
-                    new_version
-                )
-            ),
+            scheduler=scheduler,
         )
 
     def _manager(self, target, draft=None, *, session=True):
@@ -239,6 +244,64 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
 
 
 class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
+    def test_new_manager_stub_can_refit_without_immutable_weights_slot(self):
+        """Callers that initialize only the existing slots can still refit."""
+        target = _runner()
+        manager = object.__new__(SchedulerWeightUpdaterManager)
+        manager.tp_worker = SimpleNamespace(
+            model_runner=target,
+            weight_update_runners=lambda: [("target", target)],
+            deserialize_own_rank=lambda payloads: [],
+        )
+        manager.draft_worker = None
+        manager.metrics_collector = None
+        manager.scheduler = SimpleNamespace(
+            record_weight_version_change=lambda new_version: self.recorded.append(
+                new_version
+            ),
+        )
+        manager.flush_cache = lambda **kwargs: True
+        manager.tp_cpu_group = None
+        manager._session = None
+
+        self.assertTrue(
+            manager.begin_weight_update(BeginWeightUpdateReqInput()).success
+        )
+        for operation in (
+            manager.update_weights_from_disk,
+            manager.update_weights_from_ipc,
+            manager.update_weights_from_tensor,
+            manager.update_weights_from_distributed,
+        ):
+            with self.subTest(operation=operation.__name__):
+                self.assertTrue(operation(_request()).success)
+        self.assertEqual(self.recorded, ["v2"] * 4)
+
+    def test_immutable_external_cache_rejects_weight_mutations_before_refit(self):
+        cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+        cache.linker = SimpleNamespace(
+            cache_linker=SimpleNamespace(requires_immutable_weights=True)
+        )
+        target, draft = _runner(), _runner()
+        with get_parallel().override(tp_group=SimpleNamespace(cpu_group=None)):
+            manager = self._build_manager(target, draft, tree_cache=cache)
+
+        for operation, request in (
+            (manager.begin_weight_update, BeginWeightUpdateReqInput()),
+            (manager.update_weights_from_disk, _request()),
+            (manager.update_weights_from_ipc, _request()),
+            (manager.update_weights_from_tensor, _request()),
+            (manager.update_weights_from_distributed, _request()),
+        ):
+            with self.subTest(operation=operation.__name__):
+                output = operation(request)
+                self.assertFalse(output.success)
+                self.assertIn("requires immutable weights", output.message)
+        self.assertIsNone(manager._session)
+        self.assertEqual(self.recorded, [])
+        self.assertEqual(target.weight_updater.method_calls, [])
+        self.assertEqual(draft.weight_updater.method_calls, [])
+
     def test_distributed_update_receives_once_on_target_loads_into_each(self):
         """A draft runner that received its own broadcast would deadlock the update group."""
         target, draft = _runner(), _runner()

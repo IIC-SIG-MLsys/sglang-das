@@ -28,6 +28,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
@@ -69,10 +70,9 @@ _EXTERNAL_LINKER_SUPPORTED_COMPONENTS = frozenset(
 class LayerWiseLoadCounter:
     """CPU completion counter compatible with KV pools' layer wait hook.
 
-    A failed layer does not raise into the forward that waits on it: the
-    forward runs on whatever the slots hold, and :meth:`finish` reports the
-    failure afterwards so the scheduler can abort the loading requests before
-    their output is used.
+    For recoverable failures, :meth:`finish` lets the scheduler discard the
+    affected requests' output. A failure that leaves DMA completion unproven
+    stops forward before it accesses the layer.
     """
 
     def __init__(
@@ -107,10 +107,11 @@ class LayerWiseLoadCounter:
         futures = self.futures.get(index)
         if futures is None:
             return
-        # Blocks until the layer resolves; a failure is reported by finish().
-        futures[threshold].exception()
-        # Runs on failure too: an MLA dedup source must still issue the layer
-        # broadcast its peers are waiting for.
+        error = futures[threshold].exception()
+        if getattr(error, "fatal_dma_error", False):
+            raise error
+        # Mooncake MLA dedup must still broadcast on a recoverable failure.
+        # The HCU linker reports fatal DMA errors and has no broadcast callback.
         if self.on_layer_ready is not None:
             self.on_layer_ready(index, threshold)
 
@@ -137,9 +138,15 @@ class ExternalLinkerLoadError(RuntimeError):
 
 
 class UnifiedCacheLinker(ABC):
-    """External KV store reached directly from the device pools."""
+    """External KV store reached directly from the device pools.
+
+    Backends can implement ``prepare_load_for_revalidation(rid, transfers)``
+    to retain read pins across admission. ``load`` consumes them and
+    ``abort_prepared_load`` releases them if admission fails.
+    """
 
     layer_done_counter: object
+    requires_immutable_weights = False
 
     @abstractmethod
     def lookup(self, rid: str, transfers: list[PoolTransfer]) -> list[int]:
@@ -227,7 +234,7 @@ class UnifiedCacheLinker(ABC):
         """Cancel or retire a request-scoped host prefetch."""
 
     def abort_prepared_load(self, rid: str) -> None:
-        """Release a session claimed by the normal load path."""
+        """Release read pins or a session claimed by the normal load path."""
 
 
 class ExternalCacheHitMarker(NamedTuple):
@@ -413,10 +420,17 @@ class UnifiedCacheLinkerWrapper:
 
         # Tail-relative: page 0 of `tail_hashes` is the first uncached page.
         if known_hit_len is None:
+            lookup_error = None
+            try:
+                restorable = self.cache_linker.lookup(req.rid, lookup_transfers)
+            except Exception as exc:
+                lookup_error = exc
+                restorable = []
             hit_pages = self._sync_restorable_prefix(
-                self.cache_linker.lookup(req.rid, lookup_transfers),
+                restorable,
                 num_pages=len(tail_hashes),
                 device_hit_pages=0,
+                lookup_error=lookup_error,
             )
             if cache.pp_size > 1:
                 req.external_cache_hit_length = device_hit_len + hit_pages * page
@@ -450,7 +464,12 @@ class UnifiedCacheLinkerWrapper:
         )
 
     def _sync_restorable_prefix(
-        self, restorable: list[int], *, num_pages: int, device_hit_pages: int
+        self,
+        restorable: list[int],
+        *,
+        num_pages: int,
+        device_hit_pages: int,
+        lookup_error: Exception | None = None,
     ) -> int:
         """Intersect the per-rank sets of restorable prefix lengths and return the
         longest one, or 0 when the ranks share none beyond the device prefix.
@@ -460,10 +479,17 @@ class UnifiedCacheLinkerWrapper:
         makes the reduction an intersection.
         """
         mask = torch.zeros(num_pages + 1, dtype=torch.int)
+        if lookup_error is not None:
+            # Prefix length zero is unused. Carry hard failures in the same reduction.
+            mask[0] = -1
         for pages in restorable:
             if device_hit_pages < pages <= num_pages:
                 mask[pages] = 1
         self.cache._all_reduce_attn_groups(mask, torch.distributed.ReduceOp.MIN)
+        if mask[0].item() < 0:
+            if lookup_error is not None:
+                raise lookup_error
+            raise RuntimeError("External linker lookup failed on a peer rank")
         common = mask.nonzero()
         if common.numel() == 0:
             return 0
@@ -604,63 +630,35 @@ class UnifiedCacheLinkerWrapper:
                 )
                 return 0, req.last_node
 
-        # Keys can be evicted remotely (master memory-watermark eviction)
-        # between the match-time lookup and this load-back; a stale hit would
-        # then fail the async layer-wise session fatally. Re-check existence
-        # here so the request degrades to a plain cache miss instead.
-        revalidate = getattr(self.cache_linker, "revalidate_load", None)
-        locally_valid = True
-        if not prepared_from_host_prefetch and revalidate is not None:
-            if (
-                getattr(
-                    self.cache_linker, "requires_load_revalidation_consensus", False
-                )
-                is True
-            ):
-                try:
-                    locally_valid = revalidate(
-                        [transfer for _, transfer in component_transfers]
-                    )
-                except Exception:
-                    logger.exception("External linker revalidation failed on this rank")
-                    locally_valid = False
-                verdict = torch.tensor(int(locally_valid), dtype=torch.int)
-                cache._all_reduce_attn_groups(verdict, torch.distributed.ReduceOp.MIN)
-                locally_valid = bool(verdict.item())
-            else:
-                locally_valid = revalidate(
-                    [transfer for _, transfer in component_transfers]
-                )
-        if not locally_valid:
-            self._update_load(
-                ExternalLinkerLoadPhase.ABORT,
-                req,
-                component_transfers,
-                prefix_len,
-            )
-            return 0, req.last_node
-
-        full_transfer = component_transfers[0][1]
-        assert full_transfer.name == PoolName.KV
-        # Queue before PREPARE touches the request, so a refused load only has
-        # the allocations to undo before falling back to recompute. The result
-        # depends on the transfers alone, so every rank takes the same branch.
+        # Confirm the match at admission and let the backend pin the exact
+        # sources before the ranks agree to queue the load.
+        transfers = [transfer for _, transfer in component_transfers]
+        queued = False
+        load_error: BaseException | None = None
         try:
-            queued = self.cache_linker.load(
-                req.rid, [transfer for _, transfer in component_transfers]
+            can_load = prepared_from_host_prefetch or self._revalidate_load(
+                transfers, rid=req.rid
             )
-        except BaseException:
-            self.cache_linker.abort_prepared_load(req.rid)
-            self._update_load(
-                ExternalLinkerLoadPhase.ABORT, req, component_transfers, prefix_len
-            )
-            raise
+            if can_load:
+                assert transfers[0].name == PoolName.KV
+                # Queue before PREPARE touches the request so refusal only
+                # needs to undo the allocations.
+                queued = self.cache_linker.load(req.rid, transfers)
+        except BaseException as error:
+            load_error = error
         if not queued:
-            self.cache_linker.abort_prepared_load(req.rid)
-            self._update_load(
-                ExternalLinkerLoadPhase.ABORT, req, component_transfers, prefix_len
-            )
+            try:
+                self.cache_linker.abort_prepared_load(req.rid)
+            finally:
+                self._abort_disagreed_load(
+                    req,
+                    component_transfers,
+                    prefix_len,
+                    cancel_prefetch=False,
+                    pending=load_error,
+                )
             return 0, req.last_node
+        full_transfer = transfers[0]
         self._update_load(
             ExternalLinkerLoadPhase.PREPARE,
             req,
@@ -691,6 +689,37 @@ class UnifiedCacheLinkerWrapper:
         self.private_load_indices[req.rid] = full_transfer.device_indices
         self.inflight_load_rids.append(req.rid)
         return len(full_transfer.device_indices), req.last_node
+
+    def _revalidate_load(
+        self, transfers: list[PoolTransfer], *, rid: str | None = None
+    ) -> bool:
+        revalidate = getattr(self.cache_linker, "revalidate_load", None)
+        if rid is not None:
+            prepare = getattr(self.cache_linker, "prepare_load_for_revalidation", None)
+            if prepare is not None:
+                revalidate = partial(prepare, rid)
+        if revalidate is None:
+            return True
+        if (
+            getattr(self.cache_linker, "requires_load_revalidation_consensus", False)
+            is not True
+        ):
+            return revalidate(transfers)
+
+        revalidate_error = None
+        try:
+            verdict = int(revalidate(transfers))
+        except Exception as exc:
+            revalidate_error = exc
+            verdict = -1
+        agreed = torch.tensor(verdict, dtype=torch.int)
+        self.cache._all_reduce_attn_groups(agreed, torch.distributed.ReduceOp.MIN)
+        result = int(agreed.item())
+        if result < 0:
+            if revalidate_error is not None:
+                raise revalidate_error
+            raise RuntimeError("External linker revalidation failed on a peer rank")
+        return result == 1
 
     def _update_load(
         self,
@@ -793,15 +822,25 @@ class UnifiedCacheLinkerWrapper:
         none enter the reduction. The verdict is reduced because an MLA dedup
         peer only receives the broadcast and never sees the source's error.
         """
-        rids, self.inflight_load_rids = self.inflight_load_rids, []
+        rids = self.inflight_load_rids
         if not rids:
             return []
-        index, self.inflight_load_index = self.inflight_load_index, -1
-        landed = torch.tensor(
-            [int(self.cache_linker.finish_layer_wise_loading(index))],
-            dtype=torch.int,
-        )
+        finish_error = None
+        try:
+            local_verdict = int(
+                self.cache_linker.finish_layer_wise_loading(self.inflight_load_index)
+            )
+        except Exception as exc:
+            finish_error = exc
+            local_verdict = -1
+        landed = torch.tensor([local_verdict], dtype=torch.int)
         self.cache._all_reduce_attn_groups(landed, torch.distributed.ReduceOp.MIN)
+        if landed.item() < 0:
+            if finish_error is not None:
+                raise finish_error
+            raise RuntimeError("External linker load completion failed on a peer rank")
+        self.inflight_load_rids = []
+        self.inflight_load_index = -1
         for rid in rids:
             self.private_load_indices.pop(rid, None)
         if landed.item():
@@ -1005,7 +1044,7 @@ class UnifiedCacheLinkerWrapper:
 
         Frees this rank's transfers, then, on the prefetched path, cancels the
         prefetch (rolling a claimed session back) even if freeing raised.
-        Raises the pending build or claim error, which stays the primary one;
+        Raises the pending load error, which stays the primary one;
         a cleanup error is logged then, and raised otherwise. Freeing stops at
         the first component that raises, so a failed cleanup does not promise
         that every slot was released.
